@@ -1,10 +1,11 @@
 """Resizable, collapsible panes on top of MyoGestic's ``Grid``.
 
 - Drag a gap between panes to resize them.
-- The small corner button of a pane collapses it to its heading line; the pane above
-  (or below, for the top one) takes the freed space. Click again to restore.
-- Right-click a pane's heading for collapse, expand, expand all, collapse others and
-  reset sizes.
+- A pane's corner buttons collapse it to a one-line bar (the pane above, or below for
+  the top one, takes the space) or pop it out into its own OS window. Clicking the bar,
+  or closing that window, brings the pane back.
+- Right-click a pane's heading for the same actions plus collapse others, expand all
+  and reset layout.
 
 ``Grid`` tracks are fixed at construction, so this rewrites them at runtime. It uses
 Grid internals (``_row_tracks``, ``_col_tracks``, ``_place``, ``_resolve_tracks``) and
@@ -13,20 +14,24 @@ is tied to the MyoGestic version it was written against.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
+from imgui_bundle import icons_fontawesome_6 as fa
 from imgui_bundle import imgui
 
 from myogestic import Fr, Grid, Px
 from myogestic._scale import current_scale
 from myogestic.grid import GUTTER, _resolve_tracks
-from myogestic.widgets.common import muted, primary
+from myogestic.widgets.common import muted, panel_header, primary
 
 MIN_PX = 60.0  # smallest pane size when dragging, logical px
-COLLAPSED_PX = 52.0  # collapsed pane: window padding + one heading line, logical px
+COLLAPSED_PX = 50.0  # collapsed pane: window padding + one heading line, logical px
 CORNER_PX = 12.0  # corner button, fits inside the theme's window padding
+POPOUT_SIZE = (900, 520)  # first size of a popped-out window, logical px
+ICON_COLLAPSED = fa.ICON_FA_CHEVRON_RIGHT
+ICON_POPPED = fa.ICON_FA_UP_RIGHT_FROM_SQUARE
 
 
 def resize_tracks(tracks: list, i: int, delta: float, sizes: list[float]) -> list:
@@ -141,7 +146,11 @@ class GridResizer:
 
 
 class PaneColumn:
-    """A single-column ``Grid`` of panes, each with a collapse button and drag gaps.
+    """A single-column ``Grid`` of panes that can be resized, collapsed and popped out.
+
+    Each pane is drawn by a zero-argument callable, so the same content can go in the
+    grid or in its own window. A collapsed or popped-out pane leaves a one-line bar
+    in the grid; clicking the bar brings it back.
 
     Parameters
     ----------
@@ -149,54 +158,182 @@ class PaneColumn:
         Pane names, top to bottom.
     heights
         Row tracks, one per pane.
+    titles
+        Display title per pane name; defaults to the capitalised name.
     """
 
-    def __init__(self, names: list[str], heights: list) -> None:
+    def __init__(self, names: list[str], heights: list, titles: dict | None = None) -> None:
         self.names = list(names)
+        self.titles = {n: (titles or {}).get(n, n.capitalize()) for n in self.names}
         self.grid = Grid.areas("\n".join(names), row_height=list(heights))
         self._base = list(heights)
         self._initial = list(heights)
         self.collapsed: set[int] = set()
+        self.popped: set[int] = set()
+        self._bodies: dict[str, Callable[[], None]] = {}
         self._resizer = GridResizer(
             self.grid, [Gap("row", i, (0, 0)) for i in range(len(names) - 1)]
         )
         self._resizer.on_change = self._dragged
 
+    # --- state ---
+
     def _dragged(self, _axis: str) -> None:
-        if not self.collapsed:
+        if not (self.collapsed or self.popped):
             self._base = list(self.grid._row_tracks)
 
-    def toggle(self, name: str, total: float | None = None) -> None:
-        """Collapse or restore pane ``name``. ``total``: column height, logical px."""
-        self._set_collapsed(self.collapsed ^ {self.names.index(name)}, total)
-
-    def _set_collapsed(self, collapsed: set[int], total: float | None = None) -> None:
+    def _relayout(self, total: float | None = None) -> None:
         if total is None:
             total = sum(self._resizer.sizes("row"))
-        self.collapsed = set(collapsed)
-        self.grid._row_tracks = collapsed_tracks(self._base, self.collapsed, total)
+        self.grid._row_tracks = collapsed_tracks(self._base, self.collapsed | self.popped, total)
+
+    def toggle(self, name: str, total: float | None = None) -> None:
+        """Collapse or expand pane ``name``. ``total``: column height, logical px."""
+        self.collapsed ^= {self.names.index(name)}
+        self._relayout(total)
 
     def expand_all(self, total: float | None = None) -> None:
-        """Open every pane in the column."""
-        self._set_collapsed(set(), total)
+        """Expand every collapsed pane (popped-out panes stay out)."""
+        self.collapsed = set()
+        self._relayout(total)
 
     def collapse_others(self, name: str, total: float | None = None) -> None:
         """Collapse every pane except ``name``."""
         keep = self.names.index(name)
-        self._set_collapsed({i for i in range(len(self.names)) if i != keep}, total)
+        self.collapsed = {i for i in range(len(self.names)) if i != keep}
+        self._relayout(total)
 
     def reset(self, total: float | None = None) -> None:
-        """Original sizes, everything open."""
+        """Original sizes, every pane expanded and back in the grid."""
         self._base = list(self._initial)
-        self._set_collapsed(set(), total)
+        self.collapsed = set()
+        self.popped = set()
+        self._relayout(total)
 
-    @contextmanager
-    def pane(self, name: str) -> Iterator[None]:
-        """``with column.pane("log"):`` draws the pane, its corner button and menu."""
+    def pop_out(self, name: str, total: float | None = None) -> None:
+        """Show pane ``name`` in its own window."""
+        i = self.names.index(name)
+        self.popped.add(i)
+        self.collapsed.discard(i)
+        self._relayout(total)
+
+    def bring_back(self, name: str, total: float | None = None) -> None:
+        """Put a popped-out pane back in the grid."""
+        self.popped.discard(self.names.index(name))
+        self._relayout(total)
+
+    # --- drawing ---
+
+    def pane(self, name: str, body: Callable[[], None]) -> None:
+        """Draw pane ``name``: its content, or a one-line bar if collapsed or popped out."""
+        self._bodies[name] = body
+        i = self.names.index(name)
         with self.grid.area(name):
-            yield
-            self._corner_button(name)
+            if i in self.popped:
+                self._bar(
+                    name,
+                    ICON_POPPED,
+                    "in its own window · click to bring back",
+                    lambda: self.bring_back(name),
+                )
+            elif i in self.collapsed:
+                self._bar(name, ICON_COLLAPSED, "", lambda: self.toggle(name))
+            else:
+                body()
+                self._corner_buttons(name)
             self._context_menu(name)
+
+    def gaps_ui(self) -> None:
+        """Draw the drag handles between panes. Call after all panes."""
+        self._resizer.ui()
+
+    def popouts_ui(self) -> None:
+        """Draw the popped-out panes as separate windows. Call once per frame."""
+        for i in sorted(self.popped):
+            name = self.names[i]
+            body = self._bodies.get(name)
+            if body is None:
+                continue
+            # Own OS window with the system title bar (minimise, maximise, close).
+            cls = imgui.WindowClass()
+            cls.viewport_flags_override_set = imgui.ViewportFlags_.no_auto_merge
+            cls.viewport_flags_override_clear = (
+                imgui.ViewportFlags_.no_decoration | imgui.ViewportFlags_.no_task_bar_icon
+            )
+            imgui.set_next_window_class(cls)
+            main = imgui.get_main_viewport()
+            scale = current_scale()
+            imgui.set_next_window_pos(
+                imgui.ImVec2(main.pos.x + 80 * scale, main.pos.y + 80 * scale),
+                imgui.Cond_.appearing,
+            )
+            imgui.set_next_window_size(
+                imgui.ImVec2(POPOUT_SIZE[0] * scale, POPOUT_SIZE[1] * scale),
+                imgui.Cond_.appearing,
+            )
+            flags = imgui.WindowFlags_.no_title_bar | imgui.WindowFlags_.no_collapse
+            visible, keep_open = imgui.begin(
+                f"{self.titles[name]}###vibro_popout_{name}", True, flags
+            )
+            if visible:
+                body()
+            imgui.end()
+            if keep_open is False:  # the window's close button
+                self.bring_back(name)
+
+    def _bar(self, name: str, icon: str, note: str, on_click: Callable[[], None]) -> None:
+        imgui.set_scroll_y(0.0)
+        panel_header(f"{self.titles[name]}  {note}".strip(), icon)
+        if imgui.is_window_hovered(imgui.HoveredFlags_.child_windows):
+            imgui.set_mouse_cursor(imgui.MouseCursor_.hand)
+            imgui.set_tooltip("Click to bring back" if note else "Click to expand")
+            if imgui.is_mouse_clicked(imgui.MouseButton_.left):
+                on_click()
+
+    def _corner_buttons(self, name: str) -> None:
+        scale = current_scale()
+        size = CORNER_PX * scale
+        pad = 2 * scale
+        right = imgui.get_window_width() - size - pad
+        if imgui.get_scroll_max_y() > 0:
+            right -= imgui.get_style().scrollbar_size
+        y = imgui.get_scroll_y() + pad
+        draw = imgui.get_window_draw_list()
+
+        def button(x: float, tip: str, key: str) -> tuple[bool, imgui.ImVec2, int]:
+            imgui.set_cursor_pos(imgui.ImVec2(x, y))
+            clicked = imgui.invisible_button(f"##{key}_{name}", imgui.ImVec2(size, size))
+            imgui.set_item_tooltip(tip)
+            color = imgui.get_color_u32(primary() if imgui.is_item_hovered() else muted())
+            return clicked, imgui.get_item_rect_min(), color
+
+        m = size * 0.25
+        if len(self.names) > 1:  # collapsing the only pane of a column gains nothing
+            clicked, p, color = button(right, "Collapse", "collapse")
+            draw.add_triangle_filled(
+                imgui.ImVec2(p.x + m, p.y + m),
+                imgui.ImVec2(p.x + size - m, p.y + m),
+                imgui.ImVec2(p.x + size / 2, p.y + size - m),
+                color,
+            )
+            if clicked:
+                self.toggle(name)
+            right -= size + 4 * scale
+        clicked, p, color = button(right, "Pop out into its own window", "popout")
+        # Square with an arrow leaving its top-right corner.
+        draw.add_rect(
+            imgui.ImVec2(p.x + m * 0.6, p.y + m * 1.4),
+            imgui.ImVec2(p.x + size - m * 1.4, p.y + size - m * 0.6),
+            color,
+        )
+        draw.add_line(
+            imgui.ImVec2(p.x + size / 2, p.y + size / 2),
+            imgui.ImVec2(p.x + size - m * 0.4, p.y + m * 0.4),
+            color,
+            1.5 * scale,
+        )
+        if clicked:
+            self.pop_out(name)
 
     def _context_menu(self, name: str) -> None:
         popup = f"##pane_menu_{name}"
@@ -210,59 +347,24 @@ class PaneColumn:
             imgui.open_popup(popup)
         if not imgui.begin_popup(popup):
             return
-        is_collapsed = self.names.index(name) in self.collapsed
-        if imgui.menu_item_simple("Expand" if is_collapsed else "Collapse"):
-            self.toggle(name)
-        if imgui.menu_item_simple("Collapse others", enabled=len(self.names) > 1):
-            self.collapse_others(name)
+        i = self.names.index(name)
+        popped = i in self.popped
+        if imgui.menu_item_simple("Bring back" if popped else "Pop out"):
+            if popped:
+                self.bring_back(name)
+            else:
+                self.pop_out(name)
+        if len(self.names) > 1 and not popped:
+            if imgui.menu_item_simple("Expand" if i in self.collapsed else "Collapse"):
+                self.toggle(name)
+            if imgui.menu_item_simple("Collapse others"):
+                self.collapse_others(name)
         if imgui.menu_item_simple("Expand all", enabled=bool(self.collapsed)):
             self.expand_all()
         imgui.separator()
-        if imgui.menu_item_simple("Reset sizes"):
+        if imgui.menu_item_simple("Reset layout"):
             self.reset()
         imgui.end_popup()
-
-    def _corner_button(self, name: str) -> None:
-        is_collapsed = self.names.index(name) in self.collapsed
-        scale = current_scale()
-        size = CORNER_PX * scale
-        pad = 2 * scale
-        if is_collapsed:
-            imgui.set_scroll_y(0.0)  # keep the heading line in view
-        # Top-right corner, inside the window padding, left of a scrollbar if one shows.
-        right = imgui.get_window_width() - size - pad
-        if imgui.get_scroll_max_y() > 0:
-            right -= imgui.get_style().scrollbar_size
-        corner = imgui.ImVec2(right, imgui.get_scroll_y() + pad)
-        imgui.set_cursor_pos(corner)
-        clicked = imgui.invisible_button(f"##collapse_{name}", imgui.ImVec2(size, size))
-        hovered = imgui.is_item_hovered()
-        imgui.set_item_tooltip("Expand" if is_collapsed else "Collapse")
-        color = imgui.get_color_u32(primary() if hovered else muted())
-        top_left = imgui.get_item_rect_min()  # screen position of the button
-        x0, y0 = top_left.x, top_left.y
-        m = size * 0.25
-        draw = imgui.get_window_draw_list()
-        if is_collapsed:  # pointing right
-            draw.add_triangle_filled(
-                imgui.ImVec2(x0 + m, y0 + m),
-                imgui.ImVec2(x0 + size - m, y0 + size / 2),
-                imgui.ImVec2(x0 + m, y0 + size - m),
-                color,
-            )
-        else:  # pointing down
-            draw.add_triangle_filled(
-                imgui.ImVec2(x0 + m, y0 + m),
-                imgui.ImVec2(x0 + size - m, y0 + m),
-                imgui.ImVec2(x0 + size / 2, y0 + size - m),
-                color,
-            )
-        if clicked:
-            self.toggle(name)
-
-    def gaps_ui(self) -> None:
-        """Draw the drag handles between panes. Call after all panes."""
-        self._resizer.ui()
 
 
 @contextmanager

@@ -123,3 +123,19 @@ def test_gesture_names_are_translated_for_the_virtual_hand(ns):
     assert ns["vhi_gesture"]("Pinch") == "TwoFingerPinch"
     assert ns["vhi_gesture"]("Fist") == "Fist"
     assert ns["vhi_gesture"]("Pointing") == "Pointing"  # not listed: unchanged
+
+
+def test_frame_with_panes_popped_out_and_collapsed(ns, monkeypatch, implot_frame):
+    from imgui_bundle import hello_imgui, imgui
+
+    monkeypatch.setattr(
+        hello_imgui,
+        "image_and_size_from_asset",
+        lambda name: SimpleNamespace(texture_id=1, size=imgui.ImVec2(64, 64)),
+    )
+    ns["LEFT"].pop_out("signal", total=600)
+    ns["LEFT"].toggle("log", total=600)
+    ns["RIGHT"].pop_out("bracelet", total=600)
+    implot_frame(lambda: ns["vibro_ui"](ns["app"].ctx))
+    ns["LEFT"].reset(total=600)
+    ns["RIGHT"].reset(total=600)

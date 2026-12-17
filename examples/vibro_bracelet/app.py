@@ -350,7 +350,7 @@ gesture_editor = GestureEditor()
 # --- widgets and layout ---
 
 # Columns: left (signal, simulator, log), middle (step, sessions), right (bracelet).
-# Drag a gap to resize; a pane's corner button collapses it to its heading line.
+# Drag a gap to resize; a pane's corner buttons collapse it or pop it out.
 TOP = Grid.areas(
     """
     header header header
@@ -362,8 +362,14 @@ TOP = Grid.areas(
     bare=("header", "status"),
 )
 top_gaps = GridResizer(TOP, [Gap("col", 0, (1, 1)), Gap("col", 1, (1, 1))])
-LEFT = PaneColumn(["signal", "simulator", "log"], [Fr(1), Px(76), Px(110)])
-MIDDLE = PaneColumn(["step", "sessions"], [Fr(3), Fr(1)])
+LEFT = PaneColumn(
+    ["signal", "simulator", "log"],
+    [Fr(1), Px(76), Px(110)],
+    titles={"signal": "Signal · EMG", "simulator": "Simulated EMG", "log": "Activity log"},
+)
+MIDDLE = PaneColumn(["step", "sessions"], [Fr(3), Fr(1)], titles={"step": "Step"})
+RIGHT = PaneColumn(["bracelet"], [Fr(1)])
+COLUMNS = (LEFT, MIDDLE, RIGHT)
 steps = StepBar(["Connect", "Record", "Train", "Predict"], widget_id="vibro_steps")
 participant = ParticipantPanel()
 header = AppHeader("Vibrotactile bracelet", steps=steps, participant=participant)
@@ -687,45 +693,48 @@ def vibro_ui(ctx: Context) -> None:
     if active != 1:
         recording.ui(ctx, visible=False)
 
+    def sessions_body() -> None:
+        pipeline.training_data = sessions.ui(participant=ctx.participant)
+
+    def step_body() -> None:
+        panel_header(steps.steps[active])
+        if active == 0:
+            connect_ui(ctx)
+        elif active == 1:
+            recording.ui(ctx)
+            imgui.spacing()
+            gesture_editor.ui(ctx)
+        elif active == 2:
+            imgui.text_colored(muted(), "Features")
+            features.ui()
+            imgui.spacing()
+            train_button.ui()
+            save_model_button.ui()
+            imgui.same_line()
+            load_model_button.ui()
+            training_log.ui()
+        else:
+            prediction.ui()
+            predict_button.ui()
+
     with region(TOP, "middle"):
-        with MIDDLE.pane("sessions"):
-            pipeline.training_data = sessions.ui(participant=ctx.participant)
-        with MIDDLE.pane("step"):
-            panel_header(steps.steps[active])
-            if active == 0:
-                connect_ui(ctx)
-            elif active == 1:
-                recording.ui(ctx)
-                imgui.spacing()
-                gesture_editor.ui(ctx)
-            elif active == 2:
-                imgui.text_colored(muted(), "Features")
-                features.ui()
-                imgui.spacing()
-                train_button.ui()
-                save_model_button.ui()
-                imgui.same_line()
-                load_model_button.ui()
-                training_log.ui()
-            else:
-                prediction.ui()
-                predict_button.ui()
+        MIDDLE.pane("sessions", sessions_body)
+        MIDDLE.pane("step", step_body)
         MIDDLE.gaps_ui()
 
     with region(TOP, "left"):
-        with LEFT.pane("signal"):
-            viewer.ui(ctx)
-        with LEFT.pane("simulator"):
-            simulator.ui(ctx)
-        with LEFT.pane("log"):
-            log.ui(ctx)
+        LEFT.pane("signal", lambda: viewer.ui(ctx))
+        LEFT.pane("simulator", lambda: simulator.ui(ctx))
+        LEFT.pane("log", lambda: log.ui(ctx))
         LEFT.gaps_ui()
 
-    with TOP.area("bracelet"):
-        bracelet_panel.ui(ctx)
+    with region(TOP, "bracelet"):
+        RIGHT.pane("bracelet", lambda: bracelet_panel.ui(ctx))
     with TOP.area("status"):
         status.ui(ctx)
     top_gaps.ui()
+    for column in COLUMNS:
+        column.popouts_ui()
 
 
 def main() -> None:

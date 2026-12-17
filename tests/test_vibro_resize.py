@@ -80,3 +80,43 @@ def test_menu_actions_collapse_others_expand_all_and_reset():
     column._base = list(column.grid._row_tracks)
     column.reset(total=600)
     assert column.grid._row_tracks == [Fr(1), Px(76), Px(110)]
+
+
+def test_pop_out_frees_the_slot_and_bring_back_restores_it():
+    from vibro_bracelet.resize import PaneColumn
+
+    column = PaneColumn(["signal", "simulator", "log"], [Fr(1), Px(76), Px(110)])
+    column.pop_out("signal", total=600)
+    assert column.popped == {0}
+    sizes = _resolve_tracks(column.grid._row_tracks, 600, 1.0)
+    assert sizes[0] == pytest.approx(COLLAPSED_PX)  # only the bar is left in the grid
+    column.bring_back("signal", total=600)
+    assert column.popped == set()
+    assert column.grid._row_tracks == [Fr(1), Px(76), Px(110)]
+
+
+def test_popping_out_a_collapsed_pane_un_collapses_it():
+    from vibro_bracelet.resize import PaneColumn
+
+    column = PaneColumn(["step", "sessions"], [Fr(3), Fr(1)])
+    column.toggle("sessions", total=400)
+    column.pop_out("sessions", total=400)
+    assert column.collapsed == set()
+    assert column.popped == {1}
+
+
+def test_reset_brings_every_pane_back():
+    from vibro_bracelet.resize import PaneColumn
+
+    column = PaneColumn(["signal", "simulator", "log"], [Fr(1), Px(76), Px(110)])
+    column.pop_out("log", total=600)
+    column.toggle("simulator", total=600)
+    column.reset(total=600)
+    assert column.popped == set() and column.collapsed == set()
+
+
+def test_titles_default_to_the_name():
+    from vibro_bracelet.resize import PaneColumn
+
+    column = PaneColumn(["log", "signal"], [Fr(1), Fr(1)], titles={"signal": "Signal · EMG"})
+    assert column.titles == {"log": "Log", "signal": "Signal · EMG"}
